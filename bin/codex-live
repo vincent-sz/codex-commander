@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+TMUX_BIN="${TMUX_BIN:-$(command -v tmux || echo /opt/homebrew/bin/tmux)}"
+SESSION="codex-live"
+CODEX_DIR="/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS"
+
+if ! "$TMUX_BIN" has-session -t "$SESSION" 2>/dev/null; then
+  "$TMUX_BIN" new-session -d -s "$SESSION" -n "Codex" \
+    "export PATH=\"$CODEX_DIR:\$PATH\"; clear; printf '\n  ================================================\n   已接通 Antigravity × 原版 Codex 共享窗口\n  ================================================\n\n   保持这个右侧窗口打开即可。\n   每次左边派活时，原版 Codex 界面会自动在这里跑起来。\n   （提示：鼠标滚轮可直接上下翻看）\n\n'; exec bash"
+  "$TMUX_BIN" set-option -t "$SESSION" mouse on >/dev/null 2>&1 || true
+  "$TMUX_BIN" set-option -t "$SESSION" history-limit 10000 >/dev/null 2>&1 || true
+  "$TMUX_BIN" set-option -t "$SESSION" status-style "bg=colour236,fg=colour252" >/dev/null 2>&1 || true
+  "$TMUX_BIN" set-option -t "$SESSION" status-left " Codex 实时界面 " >/dev/null 2>&1 || true
+  "$TMUX_BIN" set-option -t "$SESSION" status-right " 鼠标滚轮可翻屏 " >/dev/null 2>&1 || true
+fi
+
+exec "$TMUX_BIN" attach-session -t "$SESSION"

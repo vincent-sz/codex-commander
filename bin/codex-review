@@ -1,0 +1,225 @@
+#!/usr/bin/env python3
+"""
+codex-review: Graded, anti-deadlock pre-merge code review wrapper for Antigravity -> Codex.
+
+- Default model: `gpt-6.3-astra` (override anytime with --model).
+- Quota-friendly default effort: `medium` (use --effort high or --deep for critical core modules).
+- Native live Codex TUI: runs inside tmux session `codex-live` by default (pass --headless for silent mode).
+- Anti-ping-pong guardrails: max 2 rounds (--round >= 3 exits 2), BLOCKER-only rejection.
+"""
+
+import argparse
+import importlib.util
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+CHATGPT_CODEX_BIN = (
+    "/Applications/ChatGPT.app/Contents/Resources/codex-cli/"
+    "CodexCLI.app/Contents/MacOS/codex"
+)
+MAX_ROUNDS = 2
+INLINE_DIFF_LIMIT = 24000
+DEFAULT_MODEL = "gpt-6.3-astra"
+
+REVIEW_CONTRACT = """[ROLE CONTRACT - GRADED ANTI-DEADLOCK CODE REVIEWER]
+你是只读代码审查员（当前第 {round_num}/{max_rounds} 轮），严禁修改任何文件。
+严格分级规则（防吹毛求疵和死循环）：
+1. BLOCKER（只有这类能打回）：
+   - 会导致功能损坏、破坏确定性/一致性、数据丢失/损坏、越权/安全事故、或编译/核心测试失败；
+   - 必须同时给出：精确文件与行号 + 具体触发路径（能说出怎么发生，不能靠“理论上可能”）。
+2. NOTE（记录建议，绝对不能打回）：
+   - 代码风格、命名偏好、罕见极端巧合边界、顺手重构建议一律归入 NOTE。
+3. 审查聚焦真实改动范围，可以只读查看关联上下文核实调用方，但不要把原有历史欠账算作本次 BLOCKER。
+4. 输出必须严格按以下简洁格式，最后一行必须是固定裁决：
+   ### BLOCKER
+   - （无则写“无”）
+   ### NOTE
+   - （无则写“无”，最多 5 条）
+   VERDICT: PASS 或 VERDICT: CHANGES_REQUESTED（仅当 BLOCKER 非空时才允许 CHANGES_REQUESTED）
+"""
+
+
+def load_bridge():
+    bridge_path = Path(__file__).resolve().parent / "codex-live-bridge.py"
+    spec = importlib.util.spec_from_file_location("codex_live_bridge", bridge_path)
+    mod = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def resolve_codex_bin() -> str:
+    env_bin = os.environ.get("CODEX_BIN")
+    if env_bin and Path(env_bin).is_file():
+        return env_bin
+    if Path(CHATGPT_CODEX_BIN).is_file():
+        return CHATGPT_CODEX_BIN
+    found = shutil.which("codex")
+    if found:
+        return found
+    sys.stderr.write("ERROR: No codex binary found.\n")
+    sys.exit(127)
+
+
+def run_git(workdir: Path, git_args: list[str]) -> str:
+    p = subprocess.run(
+        ["git", *git_args],
+        cwd=str(workdir),
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    if p.returncode != 0:
+        raise RuntimeError(f"git {' '.join(git_args)} failed: {p.stderr.strip()}")
+    return p.stdout
+
+
+def collect_diff_context(workdir: Path, args: argparse.Namespace) -> tuple[str, str]:
+    if args.commit:
+        scope_desc = f"commit {args.commit}"
+        stat = run_git(workdir, ["show", "--stat", "--format=medium", args.commit])
+        diff = run_git(workdir, ["show", "--format=", args.commit])
+    elif args.base:
+        scope_desc = f"branch diff against {args.base}...HEAD"
+        stat = run_git(workdir, ["diff", "--stat", f"{args.base}...HEAD"])
+        diff = run_git(workdir, ["diff", f"{args.base}...HEAD"])
+    else:
+        scope_desc = "uncommitted changes (staged + unstaged + untracked)"
+        status = run_git(workdir, ["status", "--short"])
+        diff_parts = []
+        staged = run_git(workdir, ["diff", "--cached"])
+        unstaged = run_git(workdir, ["diff"])
+        if staged.strip():
+            diff_parts.append("=== STAGED DIFF ===\n" + staged)
+        if unstaged.strip():
+            diff_parts.append("=== UNSTAGED DIFF ===\n" + unstaged)
+        stat = "=== GIT STATUS ===\n" + (status.strip() or "(clean)")
+        diff = "\n\n".join(diff_parts)
+
+    return scope_desc, stat.strip() + ("\n\n" + diff.strip() if diff.strip() else "")
+
+
+def parse_args() -> argparse.Namespace:
+    p = argparse.ArgumentParser(
+        prog="codex-review",
+        description="Graded anti-deadlock Codex code review wrapper (max 2 rounds).",
+    )
+    p.add_argument("-C", "--dir", default=".", help="Git repository/worktree directory.")
+    scope = p.add_mutually_exclusive_group()
+    scope.add_argument("--uncommitted", action="store_true")
+    scope.add_argument("--base", metavar="BRANCH")
+    scope.add_argument("--commit", metavar="SHA")
+    p.add_argument("--round", type=int, default=1)
+    p.add_argument("--model", help="Optional reviewer model override.")
+    p.add_argument("--effort", choices=["low", "medium", "high", "xhigh"], default="medium")
+    p.add_argument("--deep", action="store_true")
+    p.add_argument("--headless", action="store_true")
+    p.add_argument("--focus", default="")
+    p.add_argument("--out")
+    return p.parse_args()
+
+
+def main() -> int:
+    args = parse_args()
+    if args.round < 1:
+        sys.stderr.write("ERROR: --round must be >= 1.\n")
+        return 1
+    if args.round > MAX_ROUNDS:
+        sys.stderr.write(
+            f"STOP: Review cap ({MAX_ROUNDS} rounds) reached (requested round {args.round}). "
+            "Do NOT loop further — present the remaining findings to the user for final decision.\n"
+        )
+        return 2
+
+    workdir = Path(args.dir).expanduser().resolve()
+    if not workdir.is_dir():
+        sys.stderr.write(f"ERROR: Directory does not exist: {workdir}\n")
+        return 1
+
+    try:
+        scope_desc, raw_context = collect_diff_context(workdir, args)
+    except RuntimeError as e:
+        sys.stderr.write(f"ERROR: {e}\n")
+        return 1
+
+    effective_model = args.model or DEFAULT_MODEL
+    effort = "xhigh" if args.deep else args.effort
+
+    if raw_context.strip() == "=== GIT STATUS ===\n(clean)":
+        print(f"MODEL={effective_model} EFFORT={effort} ROUND={args.round}/{MAX_ROUNDS}")
+        print("---REVIEW---")
+        print("### BLOCKER\n- 无\n### NOTE\n- 工作区无未提交改动。\nVERDICT: PASS")
+        return 0
+
+    codex_bin = resolve_codex_bin()
+    context_block = (
+        raw_context[:INLINE_DIFF_LIMIT]
+        + "\n\n[DIFF TRUNCATED — 请在只读沙箱内直接运行 git diff 或读取相关文件核实其余部分]"
+        if len(raw_context) > INLINE_DIFF_LIMIT
+        else raw_context
+    )
+
+    prompt = REVIEW_CONTRACT.format(round_num=args.round, max_rounds=MAX_ROUNDS)
+    if args.focus.strip():
+        prompt += f"\n[EXTRA FOCUS]\n{args.focus.strip()}\n"
+    prompt += f"\n[REVIEW SCOPE: {scope_desc}]\n{context_block}\n"
+
+    bridge = load_bridge()
+    use_live = (not args.headless) and (bridge.find_tmux() is not None)
+
+    if use_live:
+        rc, _, review_text = bridge.run_in_live_screen(
+            codex_bin=codex_bin,
+            workdir=workdir,
+            sandbox="read-only",
+            effort=effort,
+            prompt=prompt,
+            model=effective_model,
+        )
+    else:
+        fd, tmp_name = tempfile.mkstemp(prefix="codex-review-out-", suffix=".txt")
+        os.close(fd)
+        tmp_out = Path(tmp_name)
+        try:
+            cmd = [codex_bin, "exec", "-m", effective_model]
+            cmd.extend([
+                "-c", f'model_reasoning_effort="{effort}"',
+                "-s", "read-only",
+                "--ephemeral",
+                "-C", str(workdir),
+                "-o", str(tmp_out),
+                "-",
+            ])
+            proc = subprocess.run(
+                cmd,
+                input=prompt,
+                text=True,
+                cwd=str(workdir),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            rc = proc.returncode
+            review_text = tmp_out.read_text(encoding="utf-8").strip() if tmp_out.is_file() else proc.stderr.strip()
+        finally:
+            try:
+                tmp_out.unlink()
+            except Exception:
+                pass
+
+    if args.out and review_text:
+        out_path = Path(args.out).expanduser().resolve()
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(review_text + "\n", encoding="utf-8")
+
+    print(f"MODEL={effective_model} EFFORT={effort} ROUND={args.round}/{MAX_ROUNDS} LIVE_UI={use_live}")
+    print("---REVIEW---")
+    print(review_text)
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main())

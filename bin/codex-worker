@@ -1,0 +1,367 @@
+#!/usr/bin/env python3
+"""
+codex-worker: Antigravity (Gemini) -> Codex CLI unified execution & read-only advisor wrapper.
+
+- Default model: `gpt-6.3-astra` (override anytime with --model).
+- Quota-friendly default effort: `low` for `work`, `medium` for read-only modes (`check`/`plan`/`ask`)
+  (override with --effort low|medium|high|xhigh or --deep).
+- Native live Codex TUI: runs inside tmux session `codex-live` by default so the user watches the
+  real Codex CLI interface in Antigravity's right terminal (pass --headless to run silently).
+- Hard anti-ping-pong guardrails:
+  * Sandbox locked to `workspace-write` (`work`) or `read-only` (`check`/`plan`/`ask`).
+  * Read-only modes (`check`/`plan`/`ask`) forbid `--resume` (single pass only).
+  * `--mode work` caps `--resume` at 1 pass (exit code 2 on excess).
+"""
+
+import argparse
+import importlib.util
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+CHATGPT_CODEX_BIN = (
+    "/Applications/ChatGPT.app/Contents/Resources/codex-cli/"
+    "CodexCLI.app/Contents/MacOS/codex"
+)
+CODEX_HOME = Path.home() / ".codex"
+RUNS_DIR = Path.home() / ".gemini" / "antigravity" / "codex_runs"
+STATE_FILE = RUNS_DIR / "worker_state.json"
+MAX_RESUMES = 1
+
+DEFAULT_MODEL = "gpt-6.3-astra"
+DEFAULT_EFFORT_BY_MODE = {
+    "work": "low",
+    "check": "medium",
+    "plan": "medium",
+    "ask": "medium",
+}
+READONLY_MODES = {"check", "plan", "ask"}
+
+PLAN_CONTRACT = """[ROLE CONTRACT - INDEPENDENT READ-ONLY PLANNER]
+你是独立方案顾问。请先在当前工作目录只读调研真实代码，再完全独立地给出你的设计方案，严禁修改任何文件。
+要求：
+1. 给出清晰的实现思路、涉及的关键文件/接口、主要取舍与潜在风险；
+2. 不要假设主指挥官已经选定了某种做法，直接按你认为最稳妥的路径给出方案；
+3. 输出简洁结构化，便于主指挥官对照核实后合并拍板。
+[PROBLEM BRIEF]
+"""
+
+ASK_CONTRACT = """[ROLE CONTRACT - READ-ONLY SECOND OPINION]
+你是只读技术顾问。请结合当前工作目录的真实代码，直接回答下方问题并给出简洁判断依据，严禁修改任何文件。
+[QUESTION]
+"""
+
+WORK_CONTRACT = """[ROLE CONTRACT - SCOPED CODEX WORKER]
+你是 Antigravity 指挥官派驻的执行工程师，只在当前工作目录内按任务单落地代码与测试。
+必须遵守：
+1. 严格按任务单里的目标、接口契约、红线与验收命令执行；不擅自扩范围、不改范围外文件、不执行 git push、不安装全局依赖。
+2. 如发现任务单存在无法绕过的事实矛盾（文件/符号不存在、与既有确定性契约冲突），立刻停工并回报「事实矛盾 + 精确文件行号」，严禁靠猜硬改。
+3. 交付只输出精炼结构化结论：
+   - 改动文件
+   - 验收命令与实测结果
+   - 事实矛盾或未决风险（无则写“无”）
+[TASK BRIEF]
+"""
+
+CHECK_CONTRACT = """[ROLE CONTRACT - SINGLE-PASS READ-ONLY FACT CHECKER]
+你是只读事实核查员。对照当前工作目录的真实代码，对下方方案做唯一一次核查，严禁修改任何文件。
+规则（防无意义扯皮）：
+1. 只报两类实锤：
+   (a) 方案前提与真实代码不符（必须附精确路径和行号/符号）；
+   (b) 会破坏现有功能、确定性、稳定性或数据一致性的硬风险（必须写明具体触发路径）。
+2. 禁止泛泛吐槽代码风格、禁止无实锤的“理论上可能”、禁止另起炉灶重提大架构。
+3. 若无上述硬问题，直接输出：NO_BLOCKERS
+4. 输出尽量控制在 15 行以内，供指挥官一次性吸收拍板，不进行第二轮辩论。
+[PLAN TO FACT-CHECK]
+"""
+
+
+def load_bridge():
+    bridge_path = Path(__file__).resolve().parent / "codex-live-bridge.py"
+    spec = importlib.util.spec_from_file_location("codex_live_bridge", bridge_path)
+    mod = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def resolve_codex_bin() -> str:
+    env_bin = os.environ.get("CODEX_BIN")
+    if env_bin and Path(env_bin).is_file():
+        return env_bin
+    if Path(CHATGPT_CODEX_BIN).is_file():
+        return CHATGPT_CODEX_BIN
+    found = shutil.which("codex")
+    if found:
+        return found
+    sys.stderr.write("ERROR: No codex binary found.\n")
+    sys.exit(127)
+
+
+def read_default_config_model() -> tuple[str, str]:
+    cfg = CODEX_HOME / "config.toml"
+    model, effort = "(codex default)", "medium"
+    if not cfg.is_file():
+        return model, effort
+    text = cfg.read_text(encoding="utf-8", errors="ignore")
+    m = re.search(r'(?m)^\s*model\s*=\s*"([^"]+)"', text)
+    e = re.search(r'(?m)^\s*model_reasoning_effort\s*=\s*"([^"]+)"', text)
+    if m:
+        model = m.group(1)
+    if e:
+        effort = e.group(1)
+    return model, effort
+
+
+def print_available_models() -> int:
+    default_model, default_effort = read_default_config_model()
+    print(f"DEFAULT_CONFIG_MODEL={default_model}")
+    print(f"DEFAULT_CONFIG_EFFORT={default_effort}")
+    cache = CODEX_HOME / "models_cache.json"
+    if not cache.is_file():
+        print("MODELS_CACHE=missing")
+        return 0
+    try:
+        data = json.loads(cache.read_text(encoding="utf-8"))
+        models = data.get("models", data if isinstance(data, list) else [])
+        print("AVAILABLE_MODELS:")
+        for item in models:
+            if not isinstance(item, dict) or item.get("visibility") == "hide":
+                continue
+            slug = item.get("slug") or item.get("id") or item.get("model")
+            efforts = [
+                e.get("effort") if isinstance(e, dict) else str(e)
+                for e in (item.get("supported_reasoning_levels") or [])
+            ]
+            mark = " [default]" if slug == default_model else ""
+            print(f"  - {slug}{mark} (efforts: {', '.join(efforts)})")
+    except Exception as exc:
+        sys.stderr.write(f"WARN: Failed reading models_cache.json: {exc}\n")
+    return 0
+
+
+def load_state() -> dict:
+    if STATE_FILE.is_file():
+        try:
+            return json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            return {}
+    return {}
+
+
+def save_state(state: dict) -> None:
+    try:
+        RUNS_DIR.mkdir(parents=True, exist_ok=True)
+        STATE_FILE.write_text(json.dumps(state, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def run_headless(
+    *,
+    codex_bin: str,
+    workdir: Path,
+    mode: str,
+    effort: str,
+    final_prompt: str,
+    model: str | None,
+    resume_id: str | None,
+    sandbox: str = "workspace-write",
+    skip_git: bool = False,
+) -> tuple[int, str, str]:
+    fd, tmp_name = tempfile.mkstemp(prefix="codex-worker-out-", suffix=".txt")
+    os.close(fd)
+    tmp_out = Path(tmp_name)
+    try:
+        if resume_id:
+            cmd = [codex_bin, "exec", "resume"]
+            if model:
+                cmd.extend(["-m", model])
+            cmd.extend(["-c", f'model_reasoning_effort="{effort}"', "--json"])
+            if skip_git:
+                cmd.append("--skip-git-repo-check")
+            cmd.extend([resume_id, "-"])
+        else:
+            cmd = [codex_bin, "exec"]
+            if model:
+                cmd.extend(["-m", model])
+            cmd.extend([
+                "-c", f'model_reasoning_effort="{effort}"',
+                "-s", sandbox,
+                "-C", str(workdir),
+                "-o", str(tmp_out),
+                "--json",
+            ])
+            if mode in READONLY_MODES:
+                cmd.append("--ephemeral")
+            if skip_git:
+                cmd.append("--skip-git-repo-check")
+            cmd.append("-")
+
+        proc = subprocess.run(
+            cmd,
+            input=final_prompt,
+            text=True,
+            cwd=str(workdir),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        session_id = resume_id or ""
+        last_msg = ""
+        for line in proc.stdout.splitlines():
+            s = line.strip()
+            if not s.startswith("{"):
+                continue
+            try:
+                ev = json.loads(s)
+            except Exception:
+                continue
+            if ev.get("type") == "thread.started" and ev.get("thread_id"):
+                session_id = ev["thread_id"]
+            elif ev.get("type") == "item.completed":
+                item = ev.get("item") or {}
+                if item.get("type") == "agent_message" and item.get("text"):
+                    last_msg = item["text"]
+        if tmp_out.is_file() and tmp_out.stat().st_size > 0:
+            last_msg = tmp_out.read_text(encoding="utf-8").strip()
+        if not last_msg and proc.returncode != 0:
+            last_msg = proc.stderr.strip()
+        return proc.returncode, session_id, last_msg
+    finally:
+        try:
+            tmp_out.unlink()
+        except Exception:
+            pass
+
+
+def parse_args() -> argparse.Namespace:
+    p = argparse.ArgumentParser(
+        prog="codex-worker",
+        description="Unified Codex execution & read-only advisor wrapper (work/plan/check/ask) for Antigravity.",
+    )
+    p.add_argument("--list-models", action="store_true", help="List available local Codex models.")
+    p.add_argument("--mode", choices=["work", "check", "plan", "ask"], default="work")
+    p.add_argument("-C", "--dir", help="Target working directory.")
+    p.add_argument("--resume", metavar="SESSION_ID", help="Resume work session (capped at 1).")
+    p.add_argument("--force-human-approved", action="store_true")
+    p.add_argument("--model", help=f"Optional model override (defaults to {DEFAULT_MODEL}).")
+    p.add_argument("--effort", choices=["low", "medium", "high", "xhigh"], default=None)
+    p.add_argument("--deep", action="store_true", help="Shorthand for --effort xhigh.")
+    p.add_argument("--headless", action="store_true", help="Run silently without live tmux Codex TUI.")
+    p.add_argument("--no-sandbox", action="store_true", help="Use danger-full-access in work mode (for local emulators/tools needing host sysctl).")
+    p.add_argument("--out", help="Optional path to save final message.")
+    p.add_argument("--skip-git-repo-check", action="store_true")
+    p.add_argument("prompt", nargs="?", help="Task brief or plan text. Reads stdin if omitted or '-'.")
+    return p.parse_args()
+
+
+def main() -> int:
+    args = parse_args()
+    if args.list_models:
+        return print_available_models()
+
+    if not args.dir:
+        sys.stderr.write("ERROR: -C/--dir is required.\n")
+        return 1
+
+    workdir = Path(args.dir).expanduser().resolve()
+    if not workdir.is_dir():
+        sys.stderr.write(f"ERROR: Working directory does not exist: {workdir}\n")
+        return 1
+
+    raw_prompt = (sys.stdin.read() if args.prompt in (None, "-") else args.prompt).strip()
+    if not raw_prompt:
+        sys.stderr.write("ERROR: Empty prompt.\n")
+        return 1
+
+    if args.mode in READONLY_MODES and args.resume:
+        sys.stderr.write(
+            f"STOP: --mode {args.mode} is single-pass only (--resume forbidden). "
+            "Integrate the facts and decide, or escalate to the user.\n"
+        )
+        return 2
+
+    state = load_state()
+    if args.resume:
+        used = int(state.get(args.resume, {}).get("resumes", 0))
+        if used >= MAX_RESUMES and not args.force_human_approved:
+            sys.stderr.write(
+                f"STOP: Resume cap ({MAX_RESUMES}) reached for session {args.resume}. "
+                "Stop ping-ponging — take over locally or escalate to the user.\n"
+            )
+            return 2
+
+    codex_bin = resolve_codex_bin()
+    effective_model = args.model or DEFAULT_MODEL
+    effort = "xhigh" if args.deep else (args.effort or DEFAULT_EFFORT_BY_MODE[args.mode])
+    sandbox = ("danger-full-access" if args.no_sandbox else "workspace-write") if args.mode == "work" else "read-only"
+
+    contracts = {
+        "work": WORK_CONTRACT,
+        "check": CHECK_CONTRACT,
+        "plan": PLAN_CONTRACT,
+        "ask": ASK_CONTRACT,
+    }
+    if args.resume:
+        final_prompt = (
+            "[FOLLOW-UP FIX PASS - FINAL RESUME]\n"
+            "仅针对下方指出的实测失败或硬缺口做最小修复，重跑验收命令并汇报结果。\n\n"
+            + raw_prompt
+        )
+    else:
+        final_prompt = contracts[args.mode] + raw_prompt
+
+    bridge = load_bridge()
+    use_live = (not args.headless) and (bridge.find_tmux() is not None)
+
+    if use_live:
+        rc, session_id, final_text = bridge.run_in_live_screen(
+            codex_bin=codex_bin,
+            workdir=workdir,
+            sandbox=sandbox,
+            effort=effort,
+            prompt=final_prompt,
+            model=effective_model,
+            resume_session_id=args.resume,
+        )
+    else:
+        rc, session_id, final_text = run_headless(
+            codex_bin=codex_bin,
+            workdir=workdir,
+            mode=args.mode,
+            effort=effort,
+            final_prompt=final_prompt,
+            model=effective_model,
+            resume_id=args.resume,
+            sandbox=sandbox,
+            skip_git=args.skip_git_repo_check,
+        )
+
+    if args.out and final_text:
+        out_path = Path(args.out).expanduser().resolve()
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(final_text + "\n", encoding="utf-8")
+
+    if session_id and args.mode == "work":
+        entry = state.get(session_id, {"resumes": 0, "dir": str(workdir)})
+        if args.resume:
+            entry["resumes"] = int(entry.get("resumes", 0)) + 1
+        state[session_id] = entry
+        save_state(state)
+
+    print(f"MODE={args.mode} LIVE_UI={use_live}")
+    print(f"MODEL={effective_model} EFFORT={effort}")
+    if session_id:
+        print(f"SESSION_ID={session_id}")
+    print("---RESULT---")
+    print(final_text)
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main())
