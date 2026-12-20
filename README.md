@@ -33,3 +33,7 @@ git clone https://github.com/vincent-sz/codex-commander.git /tmp/codex-commander
 - “问问 GPT 怎么看”
 
 想在右侧终端实时围观 Codex 干活时，在终端里输入一次 `codex-live` 即可。
+
+## 许可证
+
+本项目采用 [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)。
